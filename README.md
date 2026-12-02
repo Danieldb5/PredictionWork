@@ -18,6 +18,7 @@ estimation, market-making maths, and **paper** trading of thin, wide-spread mark
 | [`MarketMaker.py`](MarketMaker.py) | Market-making model (Glosten–Milgrom adverse selection, Avellaneda–Stoikov arrival rates and inventory skew, fractional Kelly sizing). Prints recommended quotes; includes a Monte Carlo simulator. |
 | [`Scalper.py`](Scalper.py) | Scans for low-volume, wide-spread markets, calibrates the market maker to each from its trade history, downloads data and paper-trades the spread. |
 | [`PaperTrades/`](PaperTrades/) | Event-driven paper exchange shared by live (websocket / REST poll) and backtest (recorded-data replay) runs, with queue-position modelling. Work in progress. |
+| [`Literature/`](Literature/METHODOLOGY.md) | Methodology write-up of every model above, with the literature each one draws on (`references.bib` for LaTeX). |
 
 ## Setup
 

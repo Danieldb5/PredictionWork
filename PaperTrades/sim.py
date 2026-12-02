@@ -20,10 +20,12 @@ after we place them. A virtual order fills when:
                   hit first, fill = min(trade size, our size)
   at-level        a taker trade prints exactly at our price: the queue that
                   was ahead of us when we joined trades first
-  cross           the book shows resting orders on the other side at or
-                  through our price (someone posted inside the spread where
-                  our virtual order sits). Their order would have matched
-                  ours; each unit of crossing liquidity fills us only once.
+  cross           (--cross, default off) the book shows resting orders on the
+                  other side at or through our price. Unreliable: most such
+                  orders are other bots' post-only quotes that blink in and
+                  out and would never have traded with us. 'once' counts
+                  crossing liquidity once per order, 'on' re-counts it each
+                  time it reappears (optimistic).
 
 Queue ahead of us shrinks with trades at our level and, with
 --queue prorata (default), with cancellations at our level in proportion
@@ -204,13 +206,47 @@ class PaperExchange:
                     o.queue = min(o.queue, lv)
             o.queue = min(o.queue, lv) if self.a.queue != "conservative" else o.queue
             o.level_seen = lv
+            if self.a.cross == "off":
+                continue
             cross = crossing_size(book, o.side, o.price)
-            if cross < o.cross_used:                  # crossing orders left: forget them
-                o.cross_used = cross
+            if self.a.cross == "on" and cross < o.cross_used:   # crossing orders left: forget them
+                o.cross_used = cross                  # ('once' never forgets: blinking quotes count once)
             if ts >= o.live and cross > o.cross_used + EPS:
                 take = min(cross - o.cross_used, o.size)
                 o.cross_used += take
                 self._fill(o, take, ts, "cross", fills, fv)
+
+
+# =============================================================================
+# Anti-flicker: book levels must persist before the fair value trusts them
+# =============================================================================
+class LevelAges:
+    """First-seen time of each (side, price) level while it stays in the book.
+    Bots that blink quotes in and out every few seconds drag a book-based fair
+    value around (and our quotes with it); `filtered` drops levels younger than
+    `min_age` seconds. Levels present in the first book count as old."""
+
+    def __init__(self):
+        self.seen: dict[str, dict] = {"bid": {}, "ask": {}}
+        self.started = False
+
+    def update(self, book: OrderBook, ts: pd.Timestamp) -> None:
+        old = pd.Timestamp.min.tz_localize("UTC")
+        for side, lv in (("bid", book.bids), ("ask", book.asks)):
+            prev = self.seen[side]
+            self.seen[side] = {p: prev.get(p, ts if self.started else old) for p, s in lv if s > 0}
+        self.started = True
+
+    def filtered(self, book: OrderBook, ts: pd.Timestamp, min_age: float) -> OrderBook:
+        if min_age <= 0:
+            return book
+        cut = ts - pd.Timedelta(seconds=min_age)
+        bids = [(p, s) for p, s in book.bids if self.seen["bid"].get(p, ts) <= cut]
+        asks = [(p, s) for p, s in book.asks if self.seen["ask"].get(p, ts) <= cut]
+        if not bids or not asks:
+            return book                       # nothing stable on a side: fall back to the raw book
+        return OrderBook(bids=bids, asks=asks, tick_size=book.tick_size, last_trade=book.last_trade,
+                         token_id=book.token_id, timestamp=book.timestamp, min_order_size=book.min_order_size)
 
 
 # =============================================================================
@@ -234,11 +270,19 @@ class Market:
     fv_sd: float = float("nan")
     last_eval: pd.Timestamp | None = None
     last_trade_ts: pd.Timestamp | None = None
+    history: list = field(default_factory=list)   # pre-run trades (calibration); saved for offline replay
+    ages: LevelAges = field(default_factory=LevelAges)
 
     @property
     def pnl(self) -> float:
         mark = self.fv if not math.isnan(self.fv) else (self.book.mid if self.book and self.book.mid else 0.0)
         return self.ex.cash + self.ex.q * mark
+
+    @property
+    def pnl_mid(self) -> float:
+        """Marked to the market mid: does not trust our own fair value."""
+        mark = self.book.mid if self.book and self.book.mid is not None else self.fv
+        return self.ex.cash + self.ex.q * (0.0 if mark is None or math.isnan(mark) else mark)
 
     def trades_frame(self) -> pd.DataFrame:
         if not self.recent:
@@ -263,11 +307,12 @@ def sigma2_at(m: Market, p: float, now: pd.Timestamp) -> float:
     return max(m.calib.sigma2, m.P.sigma2_jumps(), p * (1 - p) / T, 1e-6)
 
 
-def calibrate_market(a, m: Market, history: list[dict]) -> bool:
-    """Flow / informed-trading parameters from trades *before* the run starts."""
+def calibrate_market(a, m: Market, history: list[dict], now=None) -> bool:
+    """Flow / informed-trading parameters from trades *before* the run starts (`now`)."""
     if m.book is None or m.book.spread is None or m.book.spread <= 0:
         return False
-    c = SC.calibrate(calib_frame(history), m.book.spread / 2, m.tick, a.window, a.mu_floor)
+    c = SC.calibrate(calib_frame(history), m.book.spread / 2, m.tick, a.window, a.mu_floor,
+                     now=now, rate_window_h=a.rate_window)
     if c is None or c.n_trades < a.min_trades:
         log(f"  {m.slug[:55]}: only {0 if c is None else c.n_trades} trades in window -> observe only")
         return False
@@ -299,6 +344,13 @@ class Runner:
         self.clock: pd.Timestamp | None = None
         self.n_events = 0
         os.makedirs(out, exist_ok=True)
+        hist = [r for m in markets for r in m.history]
+        if hist:
+            h = pd.DataFrame(hist)
+            for c in h.columns:
+                if h[c].dtype == object and c != "ts":
+                    h[c] = h[c].astype("string")
+            h.to_parquet(os.path.join(out, "history.parquet"), index=False)
         with open(os.path.join(out, "config.json"), "w") as f:
             json.dump({"mode": mode, **{k: v for k, v in vars(a).items() if k != "func"},
                        "markets": [{"slug": m.slug, "token": m.token, "condition": m.condition,
@@ -330,6 +382,7 @@ class Runner:
             return
         self.clock = max(self.clock, ts) if self.clock is not None else ts
         m.book = book
+        m.ages.update(book, ts)
         if book.tick_size:
             m.tick = book.tick_size
         m.ex.on_book(book, ts, self.fills, m.fv)
@@ -345,7 +398,8 @@ class Runner:
             m.ex.cancel_all()
             return
         try:
-            res = self.engine.evaluate(b, trades=m.trades_frame(), meta=m.meta, now=ts,
+            fb = m.ages.filtered(b, ts, getattr(self.a, "min_level_age", 0.0))   # stable levels only
+            res = self.engine.evaluate(fb, trades=m.trades_frame(), meta=m.meta, now=ts,
                                        smooth=True, key=m.token)
         except Exception as e:  # noqa: BLE001
             log(f"! fv {m.slug[:40]}: {type(e).__name__}: {e}")
@@ -379,7 +433,7 @@ class Runner:
             bid_queue=m.ex.bid.queue if m.ex.bid else np.nan, ask_queue=m.ex.ask.queue if m.ex.ask else np.nan,
             exp_fills_h=(Q.bid.fills_per_h if Q.bid else 0) + (Q.ask.fills_per_h if Q.ask else 0),
             exp_pnl_h=(Q.bid.pnl_per_h if Q.bid else 0) + (Q.ask.pnl_per_h if Q.ask else 0),
-            cash=m.ex.cash, pnl=m.pnl))
+            cash=m.ex.cash, pnl=m.pnl, pnl_mid=m.pnl_mid))
 
     # ---- recording (live: so the session can be replayed as a backtest) ----------
     def record_books(self, ts: pd.Timestamp) -> None:
@@ -420,18 +474,22 @@ class Runner:
 
     def status(self) -> str:
         tot = sum(m.pnl for m in self.mk.values())
+        tmid = sum(m.pnl_mid for m in self.mk.values())
         nf = sum(m.ex.n_fills for m in self.mk.values())
         inv = ", ".join(f"{m.slug[:16]}:{m.ex.q:+.0f}" for m in self.mk.values() if abs(m.ex.q) > EPS)
-        return f"PnL ${tot:+.2f}  fills {nf}  events {self.n_events:,}" + (f"  inv {inv}" if inv else "")
+        return (f"PnL ${tot:+.2f} (at FV) ${tmid:+.2f} (at mid)  fills {nf}  events {self.n_events:,}"
+                + (f"  inv {inv}" if inv else ""))
 
     def finish(self) -> dict:
         self.flush()
         rows = []
         for m in self.mk.values():
             rows.append(dict(slug=m.slug, token_id=m.token, trading=m.P is not None, inventory=m.ex.q,
-                             cash=m.ex.cash, fees=m.ex.fees, fv=m.fv, pnl=m.pnl, fills=m.ex.n_fills,
+                             cash=m.ex.cash, fees=m.ex.fees, fv=m.fv, pnl=m.pnl, pnl_mid=m.pnl_mid,
+                             mid=m.book.mid if m.book else None, fills=m.ex.n_fills,
                              volume=m.ex.volume))
         summ = {"mode": self.mode, "end": str(self.clock), "total_pnl": float(sum(r["pnl"] for r in rows)),
+                "total_pnl_mid": float(sum(r["pnl_mid"] for r in rows)),
                 "markets": rows}
         with open(os.path.join(self.out, "summary.json"), "w") as f:
             json.dump(summ, f, indent=1, default=str)

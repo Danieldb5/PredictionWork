@@ -38,7 +38,9 @@ Then map observed rates at distance s to model parameters:
 k (how much more flow you get by quoting tighter) CANNOT be identified from
 trades alone. It is the key assumption (--k, default 30: flow x2 per 2.3c
 tighter). Exponential extrapolation over a 30c half-spread is not credible, so
-the total gain is capped: k_eff = min(k, ln(flow_cap)/s), default flow_cap 3x.
+the total gain is capped: k_eff = min(k, ln(flow_cap)/s). Default flow_cap 1:
+no extra flow from quoting tighter (3x gave ~25x more expected fills than paper
+runs saw). Trade rates R come from the last --rate-window hours (default 48).
 Check both against your paper fills.
 Guards: mu >= --mu-floor (0.10: quiet markets still have informed traders);
 markets with < --min-trades in the window are not ranked; sigma^2 = max of
@@ -237,16 +239,25 @@ def sigma2_with_fv(s2: float, fv_sd: float | None, tau_h: float) -> float:
 
 
 def calibrate(tr: pd.DataFrame, half_spread: float, tick: float, window_h: float,
-              mu_floor: float = 0.0) -> Calib | None:
+              mu_floor: float = 0.0, now=None, rate_window_h: float | None = None) -> Calib | None:
+    """J, mu, sigma^2 and trade size from the long window (they need many trades);
+    trade RATES from the last `rate_window_h` hours up to `now` (flow is bursty: a week-old
+    burst should not make a market that has gone quiet look busy)."""
     if len(tr) < 5:
         return None
     end = tr["ts"].max()
     vwap = trade_vwap(tr)
+    full = tr
     tr = tr[tr["ts"] >= end - pd.Timedelta(hours=window_h)]
     if len(tr) < 5:
         return None
     hours = max((end - tr["ts"].min()).total_seconds() / 3600, 1.0)
     buys, sells = (tr["yes_side"] > 0).sum(), (tr["yes_side"] < 0).sum()
+    if rate_window_h:
+        now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+        rec = full[(full["ts"] > now - pd.Timedelta(hours=rate_window_h)) & (full["ts"] <= now)]
+        hours = float(rate_window_h)
+        buys, sells = (rec["yes_side"] > 0).sum(), (rec["yes_side"] < 0).sum()
     m = float(tr["size"].mean())
 
     moves, imps = [], []
@@ -314,7 +325,7 @@ def evaluate_candidates(mkts: list[dict], a) -> pd.DataFrame:
         except Exception as e:  # noqa: BLE001 - network hiccup: skip this market, keep scanning
             log(f"  ! skip {m['slug'][:50]}: trades fetch failed ({type(e).__name__})")
             continue
-        c = calibrate(tr, s, ob.tick_size, a.window, a.mu_floor)
+        c = calibrate(tr, s, ob.tick_size, a.window, a.mu_floor, rate_window_h=a.rate_window)
         meta = fv_meta({**m, "token_id": tok})
         res = fair_value(a, ob, tr, meta, smooth=False)
         p = res.fair_value
@@ -495,7 +506,8 @@ def cmd_scalp(a) -> None:
     for _, r in tg.iterrows():
         ob = OrderBook.from_clob_json(FD.http("GET", f"{FD.CLOB_URL}/book", params={"token_id": r["token_id"]}))
         tr = fetch_trades(r["condition_id"], max_trades=a.max_trades)
-        c = calibrate(tr, ob.spread / 2, ob.tick_size, a.window, a.mu_floor) if ob.spread else None
+        c = calibrate(tr, ob.spread / 2, ob.tick_size, a.window, a.mu_floor,
+                      rate_window_h=a.rate_window) if ob.spread else None
         if c is None:
             log(f"  skip {r['slug']}: not enough trades to calibrate")
             continue
@@ -631,8 +643,11 @@ def main(argv=None) -> None:
     ap.add_argument("--window", type=float, default=24 * 7, help="trade history window, hours")
     ap.add_argument("--max-trades", type=int, default=2000)
     ap.add_argument("--k", type=float, default=30.0, help="flow sensitivity to price (unidentified, see doc)")
-    ap.add_argument("--flow-cap", type=float, default=3.0,
-                    help="max flow multiple from quoting at fair value vs at market quotes")
+    ap.add_argument("--flow-cap", type=float, default=1.0,
+                    help="max flow multiple from quoting at fair value vs at market quotes "
+                         "(1 = quoting tighter attracts no extra traders; paper runs found 3 far too optimistic)")
+    ap.add_argument("--rate-window", type=float, default=48.0,
+                    help="hours of recent trades used for trade RATES (J/mu/size use --window)")
     ap.add_argument("--mu-floor", type=float, default=0.10, help="minimum informed share")
     ap.add_argument("--min-trades", type=int, default=20, help="min trades in window to rank a market")
     ap.add_argument("--allow-behind", action="store_true",

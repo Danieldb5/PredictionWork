@@ -17,7 +17,7 @@ puts every move on one scale.  Examples:
         50% -> 60%   dy = 0.201
         98% -> 95%   dy = 0.167
         96% -> 99%   dy = 0.202
-so one threshold THETA (default 0.15) catches all of them.
+so one threshold THETA (default 0.30) catches all of them.
 
 Let ~y be y of the price after a rolling median of 3 points (kills single-print
 outliers).  A tip segment starts at grid index s and lasts L = TIP points:
@@ -28,8 +28,13 @@ s is a tip when
    1. |D(s)| >= THETA
    2. |D(s)| is a local max (non-max suppression, peaks >= L+POST apart)
    3. persistence: mean(~y[s+L : s+L+POST]) - ~y[s-1] has the sign of D(s)
-      and magnitude >= RHO * THETA        (RHO default 0.5: the move sticks)
-   4. TIP and POST points all lie inside the market's observed data.
+      and magnitude >= RHO * |D(s)|       (RHO default 0.6: the move sticks)
+   4. quiet lead-in: over the Q = QUIET_PTS points before the tip
+      (~y[s-Q : s]) the range max-min <= QUIET_FRAC * |D(s)|
+      (defaults Q = 60 = 10 min, QUIET_FRAC = 0.33).  Rejects "tips" that are
+      just the continuation of an earlier move / a noisy market.  All Q
+      points must have real data.
+   5. TIP and POST points all lie inside the market's observed data.
 PRE points before the market's first observation are NaN-padded (valid = 0).
 
 ------------------------------------------------------------------------------
@@ -112,7 +117,8 @@ def arcsine(p: np.ndarray) -> np.ndarray:
 
 
 def detect_tips(p: np.ndarray, tip: int, post: int, theta: float, rho: float,
-                first_ok: int = 1) -> list[tuple[int, float]]:
+                first_ok: int = 1, quiet_pts: int = 60,
+                quiet_frac: float = 0.33) -> list[tuple[int, float]]:
     """Return [(s, D)] tip-segment starts on a price series p (NaN = no data).
 
     s is the first index of the TIP segment; p[s-1] is the pre-tip level.
@@ -123,7 +129,7 @@ def detect_tips(p: np.ndarray, tip: int, post: int, theta: float, rho: float,
     ys = pd.Series(arcsine(p)).rolling(3, center=True, min_periods=1).median().to_numpy()
 
     last = n - tip - post            # s must satisfy s + tip + post <= n
-    s_idx = np.arange(max(1, first_ok), last + 1)
+    s_idx = np.arange(max(1, first_ok, quiet_pts), last + 1)
     if len(s_idx) == 0:
         return []
     base = ys[s_idx - 1]
@@ -132,8 +138,13 @@ def detect_tips(p: np.ndarray, tip: int, post: int, theta: float, rho: float,
     post_mean = (csum[s_idx + tip + post] - csum[s_idx + tip]) / post
     P = post_mean - base
 
-    ok = (np.abs(D) >= theta) & (np.sign(P) == np.sign(D)) & (np.abs(P) >= rho * theta)
+    ok = (np.abs(D) >= theta) & (np.sign(P) == np.sign(D)) & (np.abs(P) >= rho * np.abs(D))
     ok &= np.isfinite(D) & np.isfinite(P)
+    if quiet_pts > 0:
+        # range of ~y over the quiet_pts points ending at s-1 (NaN if any point lacks data)
+        r = pd.Series(ys).rolling(quiet_pts, min_periods=quiet_pts)
+        rng = (r.max() - r.min()).to_numpy()[s_idx - 1]
+        ok &= np.isfinite(rng) & (rng <= quiet_frac * np.abs(D))
     cand = np.flatnonzero(ok)
     if len(cand) == 0:
         return []
@@ -251,7 +262,8 @@ def build(args) -> None:
             end_time = bk["timestamp"].iloc[-1]
         secs_to_end = (end_time - grid).total_seconds().to_numpy()
 
-        for s, D in detect_tips(price, args.tip, args.post, args.theta, args.rho, first_ok):
+        for s, D in detect_tips(price, args.tip, args.post, args.theta, args.rho, first_ok,
+                                args.quiet_pts, args.quiet_frac):
             if secs_to_end[s] < args.exclude_final_secs:
                 continue
             tips.append(dict(cid=cid, s=s, D=D, grid=grid, price=price, tr=tr,
@@ -341,7 +353,9 @@ def save(out: str, X: np.ndarray, meta: pd.DataFrame, args) -> None:
     table = pa.Table.from_pandas(meta, preserve_index=False).append_column("window", window)
     info = dict(FEATURES=FEATURES, shape=[n, T, Fn], pre=args.pre, tip=args.tip, post=args.post,
                 grid_s=args.grid_s, theta=args.theta, rho=args.rho,
-                tip_function="y=2*asin(sqrt(p)); |y[s+tip-1]-y[s-1]|>=theta, persists over post")
+                quiet_pts=args.quiet_pts, quiet_frac=args.quiet_frac,
+                tip_function="y=2*asin(sqrt(p)); |D|=|y[s+tip-1]-y[s-1]|>=theta; post mean keeps >=rho*|D|; "
+                             "range(y[s-quiet_pts:s])<=quiet_frac*|D|")
     table = table.replace_schema_metadata({**(table.schema.metadata or {}),
                                            b"tipwindows": json.dumps(info).encode()})
     pq.write_table(table, out + ".parquet", compression="zstd")
@@ -365,8 +379,11 @@ def main():
     ap.add_argument("--tip", type=int, default=10, help="points in the tip segment")
     ap.add_argument("--post", type=int, default=10, help="points after the tip")
     ap.add_argument("--grid-s", type=int, default=10, help="grid spacing in seconds (book is ~10 s)")
-    ap.add_argument("--theta", type=float, default=0.15, help="min |delta arcsine| across the tip")
-    ap.add_argument("--rho", type=float, default=0.5, help="post-window persistence as fraction of theta")
+    ap.add_argument("--theta", type=float, default=0.30, help="min |delta arcsine| across the tip")
+    ap.add_argument("--rho", type=float, default=0.6, help="post-window persistence as fraction of |D|")
+    ap.add_argument("--quiet-pts", type=int, default=60, help="points before the tip that must be quiet (0 = off)")
+    ap.add_argument("--quiet-frac", type=float, default=0.33,
+                    help="max range of y over the quiet window, as fraction of |D|")
     ap.add_argument("--min-pre", type=int, default=0, help="require this many real (unpadded) pre points")
     ap.add_argument("--exclude-final-secs", type=float, default=0,
                     help="drop tips starting within N s of market end (resolution snaps)")

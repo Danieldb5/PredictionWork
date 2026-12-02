@@ -176,7 +176,7 @@ def coverage(preds: pd.DataFrame, trades: pd.DataFrame) -> float:
         return np.nan
     p["target"] = future_vwap(p, trades, HORIZONS["30m"])
     p = p.dropna(subset=["target"])
-    if p.empty:
+    if len(p) < 20:
         return np.nan
     return float(((p["target"] - p["fv"]).abs() <= 1.2816 * p["fv_sd"]).mean())
 
@@ -199,9 +199,13 @@ def report(run: str, every: float = 60.0, horizon: str = "30m") -> str:
     if summ.get("markets"):
         s = pd.DataFrame(summ["markets"])
         s["slug"] = s["slug"].str[:55]
-        L += ["", "== PnL (marked to final fair value) ==",
-              s[["slug", "trading", "fills", "volume", "inventory", "cash", "fv", "pnl"]].round(3).to_string(index=False),
-              f"TOTAL ${summ.get('total_pnl', 0):+.2f}"]
+        cols = ["slug", "trading", "fills", "volume", "inventory", "cash", "fv", "pnl"] + \
+               [c for c in ("mid", "pnl_mid") if c in s]
+        s = s[(s["fills"] > 0) | (s["inventory"] != 0)] if len(s) > 25 else s     # long runs: traded markets only
+        L += ["", "== PnL (pnl = marked to final fair value, pnl_mid = marked to market mid) ==",
+              s[cols].round(3).to_string(index=False) if len(s) else "no market traded",
+              f"TOTAL ${summ.get('total_pnl', 0):+.2f} at fair value"
+              + (f", ${summ['total_pnl_mid']:+.2f} at mid" if "total_pnl_mid" in summ else "")]
 
     if len(fills):
         f = markouts(fills, preds)
@@ -222,9 +226,14 @@ def report(run: str, every: float = 60.0, horizon: str = "30m") -> str:
         tot_e, tot_f = fr["exp_fills"].sum(), fr["fills"].sum()
         if tot_e > 0:
             r = tot_f / tot_e
-            L.append(f"overall realised/expected = {r:.2f}  "
-                     + ("-> flow model too optimistic: lower --flow-cap / --k" if r < 0.5 else
-                        "-> flow model too pessimistic: raise --flow-cap" if r > 2 else "-> roughly consistent"))
+            zero = int(((fr["fills"] == 0) & (fr["exp_fills"] >= 1)).sum())
+            verdict = ("-> too few expected fills to judge (need >= 5; run longer)" if tot_e < 5 else
+                       "-> flow model too optimistic: lower --flow-cap / --k" if r < 0.5 else
+                       "-> flow model too pessimistic: raise --flow-cap" if r > 2 else "-> roughly consistent")
+            L.append(f"overall realised/expected = {tot_f}/{tot_e:.1f} = {r:.2f}  {verdict}")
+            if zero:
+                L.append(f"  {zero} market(s) expected >= 1 fill and got none; "
+                         f"fills are concentrated, so read the per-market ratios, not just the total")
 
     for h in ([horizon] if horizon != "all" else list(HORIZONS)):
         tab, blend, n = score(preds, trades, every, h)

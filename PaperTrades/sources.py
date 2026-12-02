@@ -94,20 +94,32 @@ def rest_book(token: str) -> OrderBook | None:
 
 
 def prepare_live(a, markets: list[Market]) -> None:
-    """Initial book + trade history (calibration and FV warm-up) for each market."""
-    for m in markets:
+    """Initial book + trade history (calibration and FV warm-up) for each market.
+    Markets without a book (resolved / closed) are dropped in place."""
+    for m in list(markets):
         m.book = rest_book(m.token)
+        if m.book is None:
+            log(f"  drop {m.slug[:55]}: no order book (closed or resolved?)")
+            markets.remove(m)
+            continue
         if m.book and m.book.tick_size:
             m.tick = m.book.tick_size
-        try:
-            hist = api_trade_rows(m, SC.fetch_trades(m.condition, max_trades=a.max_trades), "history")
-        except Exception as e:  # noqa: BLE001
-            log(f"! history {m.slug[:40]}: {e}")
-            hist = []
+        hist = []
+        for attempt in range(4):                   # 429s are common right after a scan: wait it out
+            try:
+                hist = api_trade_rows(m, SC.fetch_trades(m.condition, max_trades=a.max_trades), "history")
+                break
+            except Exception as e:  # noqa: BLE001
+                wait = 30 * (attempt + 1)
+                log(f"! history {m.slug[:40]}: {e}" + (f" - retry in {wait}s" if attempt < 3 else " - giving up"))
+                if attempt < 3:
+                    time.sleep(wait)
+        time.sleep(0.5)
+        m.history = hist
         for r in hist[-m.recent.maxlen:]:
             m.recent.append({**r, "late": True})
         if not a.observe:
-            calibrate_market(a, m, hist)
+            calibrate_market(a, m, hist, pd.Timestamp.now(tz="UTC"))
 
 
 # =============================================================================
@@ -424,7 +436,7 @@ def replay(a, out: str) -> Runner:
         for r in before[-m.recent.maxlen:]:
             m.recent.append({**r, "late": True})
         if not a.observe:
-            calibrate_market(a, m, before)
+            calibrate_market(a, m, before, t_lo)
         m.book = None
     R = Runner(a, markets, out, "backtest", live=False)
 

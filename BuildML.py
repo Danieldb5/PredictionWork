@@ -42,9 +42,14 @@ def fresh_dir(path):
 
 
 def utc(s, unit=None):
+    """Any timestamp-ish column -> datetime64[ns, UTC] (one unit everywhere, so joins work)."""
     if unit:
-        return pd.to_datetime(s, unit=unit, utc=True, errors="coerce")
-    return pd.to_datetime(s, utc=True, errors="coerce", format="mixed")
+        out = pd.to_datetime(s, unit=unit, utc=True, errors="coerce")
+    elif pd.api.types.is_datetime64_any_dtype(s):
+        out = pd.to_datetime(s, utc=True)
+    else:
+        out = pd.to_datetime(s, utc=True, errors="coerce", format="mixed")
+    return out.astype("datetime64[ns, UTC]")
 
 
 def num(s, dtype="float64"):

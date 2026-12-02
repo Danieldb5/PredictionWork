@@ -41,6 +41,9 @@ USAGE
   py FetchData.py --event <event-slug>                    every market in event(s)
   py FetchData.py --token <token-id> [...]                specific outcome tokens
   py FetchData.py --top 50                                top 50 live markets by 24h volume
+  py FetchData.py --vol-band 100 1000 --sample 100        100 random live markets whose 24h
+                                                          volume is in [$100, $1000]; the set is
+                                                          kept, resolved ones are replaced
   py FetchData.py --all --min-volume 10000                every live market with a book
                                                           (filtered; there are ~140k live
                                                           markets, so unfiltered --all
@@ -191,6 +194,36 @@ def live_markets_by_volume(limit: int | None, min_volume: float, min_liquidity: 
         time.sleep(0.1)  # be polite: a full scan is ~1,400 pages
 
 
+def band_sample(args) -> list[dict]:
+    """--vol-band LO HI --sample N: a sticky random set of live markets with 24h volume in [LO, HI].
+    Markets already tracked stay while they are live and in the scan; the rest are topped up at random."""
+    lo, hi = args.vol_band
+    pool = [m for m in live_markets_by_volume(None, lo, args.min_liquidity)
+            if lo <= _f(m.get("volume24hr")) <= hi]
+    by_id = {m.get("conditionId"): m for m in pool}
+    kept = getattr(args, "_band_ids", [])
+    # keep previously chosen markets if still live (they may have drifted out of the band: keep anyway)
+    still = [c for c in kept if c in by_id]
+    missing = [c for c in kept if c not in by_id]
+    if missing:   # drifted out of band - look them up so they are not dropped while still live
+        for c in missing:
+            try:
+                found = http("GET", f"{GAMMA_URL}/markets", params={"condition_ids": c})
+            except Exception:  # noqa: BLE001
+                found = []
+            if found and _live(found[0]):
+                by_id[c] = found[0]
+                still.append(c)
+    rng = np.random.default_rng(args.seed + len(kept))
+    fresh = [c for c in by_id if c not in set(still)]
+    need = max(0, args.sample - len(still))
+    if need and fresh:
+        still += list(rng.choice(fresh, min(need, len(fresh)), replace=False))
+    args._band_ids = still
+    log(f"vol band [{lo:g}, {hi:g}]: {len(pool)} live markets in band, tracking {len(still)}")
+    return [by_id[c] for c in still]
+
+
 def discover(args) -> list[dict]:
     """Return Gamma market dicts for the requested targets."""
     mkts: list[dict] = []
@@ -214,6 +247,8 @@ def discover(args) -> list[dict]:
         else:  # unknown to Gamma: record it bare
             mkts.append({"clobTokenIds": json.dumps([t]), "outcomes": json.dumps(["?"]),
                          "enableOrderBook": True, "acceptingOrders": True})
+    if args.vol_band:
+        mkts.extend(band_sample(args))
     if args.top or args.all:
         mkts.extend(live_markets_by_volume(None if args.all else args.top,
                                            args.min_volume, args.min_liquidity))
@@ -486,7 +521,7 @@ def run(args) -> None:
 
     while not stop["flag"]:
         t0 = time.time()
-        if (args.top or args.all) and t0 - last_meta_refresh > args.refresh_markets:
+        if (args.top or args.all or args.vol_band) and t0 - last_meta_refresh > args.refresh_markets:
             try:
                 meta = refresh_targets() or meta
             except Exception as e:  # noqa: BLE001
@@ -529,6 +564,10 @@ def main(argv=None) -> None:
     ap.add_argument("--top", type=int, help="top N live markets by 24h volume")
     ap.add_argument("--all", action="store_true",
                     help="every live market with an order book (~140k markets; combine with filters)")
+    ap.add_argument("--vol-band", type=float, nargs=2, metavar=("LO", "HI"),
+                    help="random live markets with 24h volume in [LO, HI] $ (use with --sample)")
+    ap.add_argument("--sample", type=int, default=100, help="markets to track for --vol-band (default 100)")
+    ap.add_argument("--seed", type=int, default=0, help="random seed for --vol-band")
     ap.add_argument("--min-volume", type=float, default=0,
                     help="for --top/--all: only markets with 24h volume >= this ($)")
     ap.add_argument("--min-liquidity", type=float, default=0,
@@ -548,8 +587,8 @@ def main(argv=None) -> None:
 
     if args.compact:
         return compact(args.out)
-    if not (args.slug or args.event or args.token or args.top or args.all):
-        ap.error("choose targets: --slug, --event, --token, --top N or --all")
+    if not (args.slug or args.event or args.token or args.top or args.all or args.vol_band):
+        ap.error("choose targets: --slug, --event, --token, --top N, --vol-band or --all")
     if _FV_MODEL is None:
         log("FairMV not found - fair value columns will be NaN")
     run(args)
