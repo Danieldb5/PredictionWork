@@ -8,32 +8,32 @@ estimate the subsequent trades proved right (see analysis.py).
 No real orders are ever sent.
 
   # real time (websocket), quote the top 6 markets of the last Scalper scan, 1 hour
-  py paper.py live --from-scan 6 --duration 3600
+  py PaperTrades/paper.py live --from-scan 6 --duration 3600
 
   # real time, specific markets, only record + score fair values (no quoting)
-  py paper.py live --slug some-market-slug other-slug --observe
+  py PaperTrades/paper.py live --slug some-market-slug other-slug --observe
 
   # REST polling instead of the websocket
-  py paper.py live --slug some-market-slug --poll --interval 10
+  py PaperTrades/paper.py live --slug some-market-slug --poll --interval 10
 
-  # backtest on recorded books (FetchData.py output in ../data, or a previous live run)
-  py paper.py backtest
-  py paper.py backtest --data runs/live_20261124T200000Z --k 10 --flow-cap 2
-  py paper.py backtest --slug some-market-slug --start "2026-11-24 17:30" --end "2026-11-24 19:30"
+  # backtest on recorded books (DataPipeline/FetchData.py output in data/, or a previous live run)
+  py PaperTrades/paper.py backtest
+  py PaperTrades/paper.py backtest --data PaperTrades/runs/live_20261124T200000Z --k 10 --flow-cap 2
+  py PaperTrades/paper.py backtest --slug some-market-slug --start "2026-11-24 17:30" --end "2026-11-24 19:30"
 
   # what happened / what was right
-  py paper.py report                 # latest run
-  py paper.py report runs/<run> --horizon all
-  py paper.py runs                   # list runs
+  py PaperTrades/paper.py report                 # latest run
+  py PaperTrades/paper.py report PaperTrades/runs/<run> --horizon all
+  py PaperTrades/paper.py runs                   # list runs
 
-Every run writes runs/<mode>_<UTC time>/:
+Every run writes PaperTrades/runs/<mode>_<UTC time>/:
   config.json  summary.json  report.txt
   fills.parquet        each simulated fill (kind, price, size, fv, inventory, queue)
   quotes.parquet       each re-quote (fv, our bid/ask/size, market bid/ask, expected fills & $/h)
   predictions.parquet  each fair-value evaluation with all FairMV components
   trades.parquet       every real trade seen, in the quoted token's terms
   snapshots/ levels/   (live only) recorded books in FetchData format -> replayable:
-                       `py paper.py backtest --data runs/<live run>`
+                       `py PaperTrades/paper.py backtest --data PaperTrades/runs/<live run>`
 """
 from __future__ import annotations
 

@@ -40,7 +40,7 @@ import pandas as pd
 
 from .book import BookAnalysis, OrderBook, analyse_book
 from .combine import apply_bounds, fuse
-from .core import Bound, Estimate, FVConfig, logit, sd_prob, shift_logit_from_prob, sigmoid
+from .core import Estimate, FVConfig, logit, sd_prob, shift_logit_from_prob, sigmoid
 from .data import MarketMeta, PolymarketProvider
 from .feeds import FeedContext, PluginFeed, TableFeed, ViewsFile, collect
 from .links import LinkBook, specs_from_json

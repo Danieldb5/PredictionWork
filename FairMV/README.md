@@ -34,11 +34,10 @@ information take over.
 | `tracker.py` | Kalman smoothing |
 | `data.py` | Polymarket API provider (cached); swap for your own |
 | `engine.py` | `FairValueEngine`: the pipeline and the `FairValue` result |
-| `model.py` | `FairValueModel`: book-only, stateless (old interface, used by FetchData) |
+| `model.py` | `FairValueModel`: book-only, stateless (old interface, used by DataPipeline/FetchData.py) |
 | `cli.py` | `py -m FairMV ...` |
 | `user/` | **your stuff**: `views.json`, `links.json`, `config.json`, `feeds/*.py`, `tables/*` |
 | `tests/` | `py -m pytest FairMV/tests -q` (offline) |
-| `_legacy/` | the previous FairMV.py and pre-change copies of Scalper / MarketMaker / FetchData |
 
 ## Why each piece exists (the low-volume failure modes)
 
@@ -111,8 +110,8 @@ when the NO token is valued.
 ```
 py -m FairMV show <slug> [<slug:No> ...] [--watch 5] [--both] [--no-links] [--no-feeds]
 py -m FairMV demo                       # offline: plain mid vs this model on thin books
-py Scalper.py scan / scalp ...          # uses the engine; --fv-user-dir, --no-fv-links, --no-fv-feeds
-py MarketMaker.py --slug <slug>         # live quotes now use the full engine
+py Trading/Scalper.py scan / scalp ...          # uses the engine; --fv-user-dir, --no-fv-links, --no-fv-feeds
+py Trading/MarketMaker.py --slug <slug>         # live quotes now use the full engine
 ```
 ```python
 from FairMV import FairValueEngine
@@ -141,4 +140,4 @@ All knobs are in `FVConfig` (`core.py`). Override them in `user/config.json`, e.
 
 What is still assumption rather than estimate: `trade_side_adjust`, `fusion_corr`, the σ²
 prior, and the `noise_sd` of links you write. Check them against paper-trading fills
-(`py Scalper.py report`: edge vs FV at fill).
+(`py Trading/Scalper.py report`: edge vs FV at fill).

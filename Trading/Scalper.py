@@ -38,16 +38,25 @@ Then map observed rates at distance s to model parameters:
 k (how much more flow you get by quoting tighter) CANNOT be identified from
 trades alone. It is the key assumption (--k, default 30: flow x2 per 2.3c
 tighter). Exponential extrapolation over a 30c half-spread is not credible, so
-the total gain is capped: k_eff = min(k, ln(flow_cap)/s), default flow_cap 3x.
+the total gain is capped: k_eff = min(k, ln(flow_cap)/s). Default flow_cap 1:
+no extra flow from quoting tighter (3x gave ~25x more expected fills than paper
+runs saw). Trade rates R come from the last --rate-window hours (default 48).
 Check both against your paper fills.
 Guards: mu >= --mu-floor (0.10: quiet markets still have informed traders);
 markets with < --min-trades in the window are not ranked; sigma^2 = max of
 measured 1h variance, 2 lam_I J^2 and p(1-p)/T.
 
-Fair value: with a wide spread the book says little, so
-  fv = w * FairMV(book) + (1-w) * VWAP(last 20 trades),  w = min(1, 4c / spread),
-clipped to [bid, ask]. Quotes are kept at or inside the market's best bid/ask
-(join or improve), because the flow model assumes we are the best price.
+Fair value: FairMV.FairValueEngine (see FairMV/README.md). It combines, by
+inverse variance in log-odds:
+  book     (dust-filtered, variance = uniform over the spread: weak when wide)
+  trades   (side-corrected, staleness- and size-weighted)
+  links    (correlated markets, neg-risk event sums: automatic)
+  feeds    (your views / scraped tables / plugins in FairMV/user/)
+then applies a Kalman tracker per market and clips to [bid, ask].
+FV uncertainty sd^2 is added to the MarketMaker's inventory variance
+(sigma^2 += sd^2 / tau), so it sizes down when it does not know the value.
+Quotes are kept at or inside the market's best bid/ask (join or improve),
+because the flow model assumes we are the best price.
 
 -------------------------------------------------------------------------------
 FILL SIMULATION (conservative)
@@ -62,42 +71,73 @@ PnL is marked to the current FairMV fair value.
 -------------------------------------------------------------------------------
 USAGE
 -------------------------------------------------------------------------------
-  py Scalper.py scan                         rank candidates (writes data/scan_*.parquet)
+  py Trading/Scalper.py scan                         rank candidates (writes data/scan_*.parquet)
        [--min-vol 50 --max-vol 5000 --min-spread 0.04 --min-hours 48 --max-pages 150 --top 20]
-  py Scalper.py download --n 10              trade history + 1 book snapshot of top-N from last scan
-  py Scalper.py scalp --n 5 [--interval 15 --duration 3600 --bankroll 1000]
+  py Trading/Scalper.py download --n 10              trade history + 1 book snapshot of top-N from last scan
+  py Trading/Scalper.py scalp --n 5 [--interval 15 --duration 3600 --bankroll 1000]
        paper-trade the top-N from the last scan (or --slug s1 s2 ...)
-  py Scalper.py report                       PnL / fills summary of paper trading
+  py Trading/Scalper.py report                       PnL / fills summary of paper trading
 """
 
 from __future__ import annotations
 
 import argparse
 import glob
-import json
 import math
 import os
 import signal
 import sys
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(HERE, "FairMV"))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repository root
+sys.path[:0] = [HERE, ROOT, os.path.join(ROOT, "DataPipeline")]   # MarketMaker, FairMV, FetchData
 
 import FetchData as FD                                   # noqa: E402
-from FairMV import FairValueModel, OrderBook             # noqa: E402
+from FairMV import (DEFAULT_USER_DIR, FairValueEngine, OrderBook,  # noqa: E402
+                    PolymarketProvider)
 from MarketMaker import MMParams, quote                  # noqa: E402
 
 GAMMA = "https://gamma-api.polymarket.com"
 TRADES = "https://data-api.polymarket.com/v2/trades"
-FV = FairValueModel()
 log = FD.log
+ENGINE: FairValueEngine | None = None
+
+
+def get_engine(a) -> FairValueEngine:
+    """One engine per run: holds the Kalman trackers, link bases and caches."""
+    global ENGINE
+    if ENGINE is None:
+        prov = PolymarketProvider(http_get=lambda url, **kw: FD.http("GET", url, **kw),
+                                  http_post=lambda url, **kw: FD.http("POST", url, **kw))
+        ENGINE = FairValueEngine.from_user_dir(getattr(a, "fv_user_dir", DEFAULT_USER_DIR), provider=prov)
+        if getattr(a, "no_fv_links", False):
+            ENGINE.cfg.use_links = False
+        if getattr(a, "no_fv_feeds", False):
+            ENGINE.cfg.use_feeds = False
+    return ENGINE
+
+
+def clean_row(r) -> dict:
+    """pandas row -> dict with NaN as None (bool(NaN) is True, which would fake neg_risk)."""
+    d = r.to_dict() if hasattr(r, "to_dict") else dict(r)
+    return {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in d.items()}
+
+
+def fv_meta(m: dict) -> dict:
+    """Engine meta from a Gamma market dict or a scan row (YES token)."""
+    ev = (m.get("events") or [{}])[0] if isinstance(m.get("events"), list) else {}
+    return {"slug": m.get("slug"), "question": m.get("question"),
+            "condition_id": m.get("condition_id") or m.get("conditionId"),
+            "token_id": m.get("token_id"), "outcome_index": 0,
+            "event_slug": m.get("event_slug") or ev.get("slug") or "",
+            "neg_risk": bool(m.get("neg_risk", m.get("negRisk", ev.get("negRisk", False)))),
+            "end_date": m.get("end_date") or m.get("endDate")}
 
 
 # =============================================================================
@@ -185,28 +225,39 @@ def trade_vwap(tr: pd.DataFrame, n: int = 20) -> float:
     return float((t["yes_price"] * t["size"]).sum() / t["size"].sum()) if len(t) and t["size"].sum() > 0 else float("nan")
 
 
-def blended_fv(book_fv: float | None, vwap: float, bid: float, ask: float) -> float:
-    """Book fair value is weak when the spread is wide: lean on recent trades instead.
-    weight on book = min(1, 4c / spread); result clipped inside [bid, ask]."""
-    spread = ask - bid
-    w = min(1.0, 0.04 / spread) if spread > 0 else 1.0
-    if book_fv is None or math.isnan(book_fv):
-        book_fv = 0.5 * (bid + ask)
-    fv = book_fv if math.isnan(vwap) else w * book_fv + (1 - w) * vwap
-    return min(max(fv, bid), ask)
+def fair_value(a, ob: OrderBook, trades: pd.DataFrame | None, meta: dict, smooth: bool):
+    """FairMV engine fair value (YES terms). Falls back to the logit mid if nothing usable."""
+    res = get_engine(a).evaluate(ob, trades=trades, meta=meta, smooth=smooth, key=meta.get("token_id"))
+    if res.fair_value is None and ob.best_bid is not None and ob.best_ask is not None:
+        res.fair_value = 0.5 * (ob.best_bid + ob.best_ask)
+    return res
+
+
+def sigma2_with_fv(s2: float, fv_sd: float | None, tau_h: float) -> float:
+    """Inventory variance per hour + fair-value uncertainty spread over the holding time."""
+    return s2 + ((fv_sd or 0.0) ** 2) / max(tau_h, 1e-6)
 
 
 def calibrate(tr: pd.DataFrame, half_spread: float, tick: float, window_h: float,
-              mu_floor: float = 0.0) -> Calib | None:
+              mu_floor: float = 0.0, now=None, rate_window_h: float | None = None) -> Calib | None:
+    """J, mu, sigma^2 and trade size from the long window (they need many trades);
+    trade RATES from the last `rate_window_h` hours up to `now` (flow is bursty: a week-old
+    burst should not make a market that has gone quiet look busy)."""
     if len(tr) < 5:
         return None
     end = tr["ts"].max()
     vwap = trade_vwap(tr)
+    full = tr
     tr = tr[tr["ts"] >= end - pd.Timedelta(hours=window_h)]
     if len(tr) < 5:
         return None
     hours = max((end - tr["ts"].min()).total_seconds() / 3600, 1.0)
     buys, sells = (tr["yes_side"] > 0).sum(), (tr["yes_side"] < 0).sum()
+    if rate_window_h:
+        now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+        rec = full[(full["ts"] > now - pd.Timedelta(hours=rate_window_h)) & (full["ts"] <= now)]
+        hours = float(rate_window_h)
+        buys, sells = (rec["yes_side"] > 0).sum(), (rec["yes_side"] < 0).sum()
     m = float(tr["size"].mean())
 
     moves, imps = [], []
@@ -267,7 +318,6 @@ def evaluate_candidates(mkts: list[dict], a) -> pd.DataFrame:
         ob = OrderBook.from_clob_json(b)
         if ob.spread is None or ob.spread < a.min_spread:
             continue
-        res = FV.evaluate(ob)
         s = ob.spread / 2
         try:
             time.sleep(0.25)   # Data API throttles bursts (429/503)
@@ -275,20 +325,26 @@ def evaluate_candidates(mkts: list[dict], a) -> pd.DataFrame:
         except Exception as e:  # noqa: BLE001 - network hiccup: skip this market, keep scanning
             log(f"  ! skip {m['slug'][:50]}: trades fetch failed ({type(e).__name__})")
             continue
-        c = calibrate(tr, s, ob.tick_size, a.window, a.mu_floor)
-        p = blended_fv(res.fair_value, c.vwap if c else float("nan"), ob.best_bid, ob.best_ask)
+        c = calibrate(tr, s, ob.tick_size, a.window, a.mu_floor, rate_window_h=a.rate_window)
+        meta = fv_meta({**m, "token_id": tok})
+        res = fair_value(a, ob, tr, meta, smooth=False)
+        p = res.fair_value
         row = {"slug": m["slug"], "question": m.get("question"), "condition_id": m["conditionId"],
-               "token_id": tok, "end_date": m.get("endDate"), "volume24hr": m.get("volume24hr"),
+               "token_id": tok, "end_date": m.get("endDate"), "event_slug": meta["event_slug"],
+               "neg_risk": meta["neg_risk"], "volume24hr": m.get("volume24hr"),
                "liquidity": m.get("liquidityNum"), "best_bid": ob.best_bid, "best_ask": ob.best_ask,
-               "spread": ob.spread, "tick": ob.tick_size, "book_fv": res.fair_value,
-               "trade_vwap": c.vwap if c else np.nan, "fair_value": p,
+               "spread": ob.spread, "tick": ob.tick_size, "book_fv": res.components.get("book", np.nan),
+               "trade_vwap": c.vwap if c else np.nan, "fair_value": p, "fv_raw": res.fair_value_raw,
+               "fv_sd": res.sd, "fv_conf": res.confidence,
+               "fv_signals": ", ".join(f"{s_['name']}:{s_['weight']:.0%}" for s_ in
+                                       sorted(res.signals, key=lambda z: -z["weight"])),
                "depth_bid": res.diagnostics.get("depth_bid_shares"),
                "depth_ask": res.diagnostics.get("depth_ask_shares"),
                "n_trades": c.n_trades if c else len(tr)}
         if c and c.n_trades >= a.min_trades:
             P = mm_params(c, s, ob.tick_size, a)
-            Q = quote(p, 0.0, P, sigma2_for(c, P, p, m.get("endDate")), ob.best_bid, ob.best_ask,
-                      join_or_improve=not a.allow_behind)
+            Q = quote(p, 0.0, P, sigma2_with_fv(sigma2_for(c, P, p, m.get("endDate")), res.sd, P.tau_h),
+                      ob.best_bid, ob.best_ask, join_or_improve=not a.allow_behind)
             row.update(trades_per_h=(c.R_buy + c.R_sell), mean_size=c.m, impact=c.impact, J=c.J, mu=c.mu,
                        our_bid=Q.bid.price if Q.bid else np.nan, our_bid_size=Q.bid_size,
                        our_ask=Q.ask.price if Q.ask else np.nan, our_ask_size=Q.ask_size,
@@ -314,7 +370,7 @@ def cmd_scan(a) -> None:
     path = os.path.join(a.out, f"scan_{datetime.now(timezone.utc):%Y%m%dT%H%M%S}.parquet")
     df.to_parquet(path, index=False)
     show = df.head(a.top)
-    cols = ["slug", "best_bid", "best_ask", "fair_value", "volume24hr", "n_trades", "trades_per_h", "mu", "J",
+    cols = ["slug", "best_bid", "best_ask", "fair_value", "fv_sd", "volume24hr", "n_trades", "trades_per_h", "mu", "J",
             "our_bid", "our_bid_size", "our_ask", "our_ask_size", "exp_fills_h", "exp_pnl_h"]
     with pd.option_context("display.width", 250, "display.max_colwidth", 45,
                            "display.float_format", "{:.3f}".format):
@@ -325,7 +381,7 @@ def cmd_scan(a) -> None:
 def last_scan(a) -> pd.DataFrame:
     files = sorted(glob.glob(os.path.join(a.out, "scan_*.parquet")))
     if not files:
-        raise SystemExit("no scan found: run `py Scalper.py scan` first")
+        raise SystemExit("no scan found: run `py Trading/Scalper.py scan` first")
     return pd.read_parquet(files[-1])
 
 
@@ -372,7 +428,7 @@ def cmd_download(a) -> None:
                       once=True, interval=1, duration=0, flush=1e9, levels=20,
                       refresh_markets=1e9, max_buffer=10**9, min_volume=0, min_liquidity=0))
     log(f"done -> {os.path.abspath(a.out)}  (record continuously with: "
-        f"py FetchData.py --token <ids> --out {a.out})")
+        f"py DataPipeline/FetchData.py --token <ids> --out {a.out})")
 
 
 # =============================================================================
@@ -388,12 +444,14 @@ class Book:
     calib: Calib
     end_date: str | None
     recent: pd.DataFrame
+    meta: dict = field(default_factory=dict)   # FairMV engine meta (slug, event, neg_risk, ...)
     q: float = 0.0
     cash: float = 0.0
     fees: float = 0.0
     bid: tuple | None = None    # (price, size_left, queue_ahead)
     ask: tuple | None = None
     fv: float = float("nan")
+    fv_sd: float = float("nan")
     seen: set = field(default_factory=set)
     last_ts: int = 0
     n_fills: int = 0
@@ -448,12 +506,13 @@ def cmd_scalp(a) -> None:
     for _, r in tg.iterrows():
         ob = OrderBook.from_clob_json(FD.http("GET", f"{FD.CLOB_URL}/book", params={"token_id": r["token_id"]}))
         tr = fetch_trades(r["condition_id"], max_trades=a.max_trades)
-        c = calibrate(tr, ob.spread / 2, ob.tick_size, a.window, a.mu_floor) if ob.spread else None
+        c = calibrate(tr, ob.spread / 2, ob.tick_size, a.window, a.mu_floor,
+                      rate_window_h=a.rate_window) if ob.spread else None
         if c is None:
             log(f"  skip {r['slug']}: not enough trades to calibrate")
             continue
         bk = Book(r["slug"], r["token_id"], r["condition_id"], mm_params(c, ob.spread / 2, ob.tick_size, a),
-                  c, r.get("end_date"), tr.tail(50))
+                  c, r.get("end_date"), tr.tail(200), meta=fv_meta(clean_row(r)))
         bk.seen = {(t.transaction_hash, t.token_id, t.price, t.size, t.side, t.timestamp)
                    for t in tr.itertuples()}                     # ignore history: only new trades fill us
         books[bk.token] = bk
@@ -479,7 +538,6 @@ def cmd_scalp(a) -> None:
             r, lv = FD.process_book(raw, sid, fts, lat, {"slug": bk.slug, "outcome": "Yes"}, 20, last_hash)
             snaps.append(r); levels.extend(lv)
             ob = OrderBook.from_clob_json(raw)
-            res = FV.evaluate(ob)
             # 1) fills from trades printed since last poll, against the quotes that were resting
             try:
                 tr = fetch_trades(bk.condition, max_trades=500, since_ts=start_ts)
@@ -488,16 +546,23 @@ def cmd_scalp(a) -> None:
                 if len(tr):
                     bk.recent = (pd.concat([bk.recent, tr]).drop_duplicates(
                         ["transaction_hash", "token_id", "price", "size", "side", "timestamp"])
-                        .sort_values("ts").tail(50))
+                        .sort_values("ts").tail(200))
             except Exception as e:  # noqa: BLE001
                 log(f"! trades {bk.slug[:40]}: {e}")
             # 2) re-quote
             if ob.best_bid is None or ob.best_ask is None:
                 bk.bid = bk.ask = None
                 continue
-            bk.fv = blended_fv(res.fair_value, trade_vwap(bk.recent), ob.best_bid, ob.best_ask)
-            Q = quote(bk.fv, bk.q, bk.P, sigma2_for(bk.calib, bk.P, bk.fv, bk.end_date),
-                      ob.best_bid, ob.best_ask, join_or_improve=not a.allow_behind)
+            res = fair_value(a, ob, bk.recent, bk.meta, smooth=True)
+            if res.fair_value is None:
+                bk.bid = bk.ask = None
+                continue
+            bk.fv, bk.fv_sd = res.fair_value, (res.sd if res.sd is not None else float("nan"))
+            s2 = sigma2_with_fv(sigma2_for(bk.calib, bk.P, bk.fv, bk.end_date), res.sd, bk.P.tau_h)
+            Q = quote(bk.fv, bk.q, bk.P, s2, ob.best_bid, ob.best_ask, join_or_improve=not a.allow_behind)
+            for w in res.warnings:
+                if "dust" not in w:
+                    log(f"  fv {bk.slug[:30]}: {w}")
             bk.bid = bk.ask = None
             if Q.bid:
                 ahead = level_size(ob.bids, Q.bid.price) if Q.bid.price >= ob.best_bid - 1e-9 else 0.0
@@ -505,7 +570,8 @@ def cmd_scalp(a) -> None:
             if Q.ask:
                 ahead = level_size(ob.asks, Q.ask.price) if Q.ask.price <= ob.best_ask + 1e-9 else 0.0
                 bk.ask = (Q.ask.price, Q.ask_size, ahead)
-            quotes.append(dict(ts=now, slug=bk.slug, token_id=bk.token, fv=bk.fv, inventory=bk.q,
+            quotes.append(dict(ts=now, slug=bk.slug, token_id=bk.token, fv=bk.fv, fv_sd=bk.fv_sd,
+                               fv_raw=res.fair_value_raw, fv_conf=res.confidence, inventory=bk.q,
                                mkt_bid=ob.best_bid, mkt_ask=ob.best_ask,
                                our_bid=Q.bid.price if Q.bid else np.nan, bid_size=Q.bid_size,
                                our_ask=Q.ask.price if Q.ask else np.nan, ask_size=Q.ask_size,
@@ -577,8 +643,11 @@ def main(argv=None) -> None:
     ap.add_argument("--window", type=float, default=24 * 7, help="trade history window, hours")
     ap.add_argument("--max-trades", type=int, default=2000)
     ap.add_argument("--k", type=float, default=30.0, help="flow sensitivity to price (unidentified, see doc)")
-    ap.add_argument("--flow-cap", type=float, default=3.0,
-                    help="max flow multiple from quoting at fair value vs at market quotes")
+    ap.add_argument("--flow-cap", type=float, default=1.0,
+                    help="max flow multiple from quoting at fair value vs at market quotes "
+                         "(1 = quoting tighter attracts no extra traders; paper runs found 3 far too optimistic)")
+    ap.add_argument("--rate-window", type=float, default=48.0,
+                    help="hours of recent trades used for trade RATES (J/mu/size use --window)")
     ap.add_argument("--mu-floor", type=float, default=0.10, help="minimum informed share")
     ap.add_argument("--min-trades", type=int, default=20, help="min trades in window to rank a market")
     ap.add_argument("--allow-behind", action="store_true",
@@ -587,6 +656,11 @@ def main(argv=None) -> None:
     ap.add_argument("--kelly", type=float, default=0.25)
     ap.add_argument("--tau", type=float, default=4.0, help="inventory holding time, hours")
     ap.add_argument("--max-position", type=float, default=500.0)
+    # fair value (FairMV engine)
+    ap.add_argument("--fv-user-dir", default=DEFAULT_USER_DIR,
+                    help="folder with your views.json / links.json / feeds/ / tables/ / config.json")
+    ap.add_argument("--no-fv-links", action="store_true", help="disable correlated-market / event-sum links")
+    ap.add_argument("--no-fv-feeds", action="store_true", help="disable your views and feeds")
     # targets / run
     ap.add_argument("--n", type=int, default=5, help="top-N markets from last scan")
     ap.add_argument("--slug", nargs="+", help="explicit markets instead of last scan")
@@ -596,7 +670,7 @@ def main(argv=None) -> None:
     ap.add_argument("--duration", type=float, default=0, help="seconds (0 = until Ctrl+C)")
     ap.add_argument("--flush", type=float, default=120)
     ap.add_argument("--save-trades", action="store_true", help="also append live trades to trades.parquet")
-    ap.add_argument("--out", default="data")
+    ap.add_argument("--out", default=os.path.join(ROOT, "data"))
     a = ap.parse_args(argv)
     {"scan": cmd_scan, "download": cmd_download, "scalp": cmd_scalp, "report": cmd_report}[a.cmd](a)
 

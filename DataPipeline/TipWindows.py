@@ -75,9 +75,9 @@ Output
 Load with   X, meta, feats = load_tips("data/ml/tips.parquet")
 
 Usage
-    py TipWindows.py                          # defaults
-    py TipWindows.py --theta 0.2 --min-pre 50 --exclude-final-secs 60
-    py TipWindows.py --max-tips 1000 --out data/ml/tips_1k
+    py DataPipeline/TipWindows.py                          # defaults
+    py DataPipeline/TipWindows.py --theta 0.2 --min-pre 50 --exclude-final-secs 60
+    py DataPipeline/TipWindows.py --max-tips 1000 --out data/ml/tips_1k
 """
 from __future__ import annotations
 
@@ -92,8 +92,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "data", "external", "hf_crypto_5m15m")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repository root
+SRC = os.path.join(ROOT, "data", "external", "hf_crypto_5m15m")
 
 N_LEVELS = 10
 FEATURES = (
@@ -389,7 +389,7 @@ def main():
                     help="drop tips starting within N s of market end (resolution snaps)")
     ap.add_argument("--book-tol-s", type=float, default=30, help="max staleness of as-of book snapshot")
     ap.add_argument("--max-tips", type=int, default=0, help="random subsample (0 = keep all)")
-    ap.add_argument("--out", default=os.path.join(HERE, "data", "ml", "tips"), help="output path (no extension)")
+    ap.add_argument("--out", default=os.path.join(ROOT, "data", "ml", "tips"), help="output path (no extension)")
     build(ap.parse_args())
 
 

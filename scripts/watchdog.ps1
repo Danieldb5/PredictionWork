@@ -3,15 +3,15 @@
 # Each job is identified by a unique tag in its command line; a missing job is restarted hidden.
 # A restarted paper run gets a new run folder (live_alt200_<time>) because it restarts flat.
 
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)   # repository root (this file is in scripts/)
 Set-Location $root
 $log = Join-Path $root "watchdog.log"
 
 $jobs = @(
     @{ tag = "--out data/lowvol"; dir = "data\lowvol";
-       args = "FetchData.py --vol-band 100 1000 --sample 100 --interval 10 --out data/lowvol" },
+       args = "DataPipeline/FetchData.py --vol-band 100 1000 --sample 100 --interval 10 --out data/lowvol" },
     @{ tag = "--out data/midvol"; dir = "data\midvol";
-       args = "FetchData.py --vol-band 5000 50000 --sample 100 --interval 10 --out data/midvol" },
+       args = "DataPipeline/FetchData.py --vol-band 5000 50000 --sample 100 --interval 10 --out data/midvol" },
     @{ tag = "paper.py live --name live_alt200"; dir = "PaperTrades\runs";
        args = $null }   # built below with the slug list and a fresh run name
 )
@@ -27,7 +27,7 @@ foreach ($j in $jobs) {
         $name = Split-Path $j.dir -Leaf
         $out = Join-Path $j.dir "run_$stamp.log"; $err = Join-Path $j.dir "err_$stamp.log"
     } else {
-        $slugs = Get-Content (Join-Path $root "PaperTrades\runs\alt200_slugs.txt")
+        $slugs = Get-Content (Join-Path $root "PaperTrades\markets\alt200_slugs.txt")
         $name = "live_alt200_$stamp"
         $a = "PaperTrades/paper.py live --name $name --slug $slugs"
         $out = "PaperTrades\runs\$name.log"; $err = "PaperTrades\runs\$name.err"

@@ -41,7 +41,6 @@ def gamma_market(slug: str | None = None, token: str | None = None, condition: s
 
 def market_from_gamma(g: dict, outcome: int = 0) -> Market:
     toks = FD._jl(g.get("clobTokenIds")) or []
-    ev = (g.get("events") or [{}])[0] if isinstance(g.get("events"), list) else {}
     tok = str(toks[outcome])
     meta = SC.fv_meta({**g, "token_id": tok})
     meta["outcome_index"] = outcome

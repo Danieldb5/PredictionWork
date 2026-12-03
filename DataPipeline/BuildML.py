@@ -8,8 +8,8 @@ Inputs (raw, never modified):
 Outputs: see data/README.md. Rerun any time (e.g. after FetchHistory finishes or is
 resumed); every output is rebuilt from the raw files.
 
-  py BuildML.py            # everything
-  py BuildML.py markets prices trades books resolved crypto   # any subset
+  py DataPipeline/BuildML.py            # everything
+  py DataPipeline/BuildML.py markets prices trades books resolved crypto   # any subset
 """
 from __future__ import annotations
 
@@ -23,9 +23,10 @@ import numpy as np
 import pandas as pd
 import requests
 
-RAW = os.path.join("data", "history")
-HF = os.path.join("data", "external", "hf_crypto_5m15m")
-OUT = os.path.join("data", "ml")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repository root
+RAW = os.path.join(ROOT, "data", "history")
+HF = os.path.join(ROOT, "data", "external", "hf_crypto_5m15m")
+OUT = os.path.join(ROOT, "data", "ml")
 GAMMA = "https://gamma-api.polymarket.com/markets"
 
 

@@ -78,8 +78,8 @@ noise trading [EKOP96]. This motivates the explicit adverse-selection modelling 
 
 ## 3. Data collection and preparation
 
-**Code:** [`FetchHistory.py`](../FetchHistory.py), [`FetchData.py`](../FetchData.py),
-[`BuildML.py`](../BuildML.py), [`data/README.md`](../data/README.md)
+**Code:** [`FetchHistory.py`](../DataPipeline/FetchHistory.py), [`FetchData.py`](../DataPipeline/FetchData.py),
+[`BuildML.py`](../DataPipeline/BuildML.py), [`DataPipeline/README.md`](../DataPipeline/README.md)
 
 ### 3.1 Sources
 
@@ -354,7 +354,7 @@ the model.
 
 ## 6. Market-making model
 
-**Code:** [`MarketMaker.py`](../MarketMaker.py)
+**Code:** [`MarketMaker.py`](../Trading/MarketMaker.py)
 
 The model combines the three standard ingredients of dealer theory:
 
@@ -430,7 +430,7 @@ condition [GM85] applied to the observed market spread.
 
 ## 7. Calibrating the model from trade history
 
-**Code:** [`Scalper.py`](../Scalper.py) (`calibrate`, `mm_params`); also used by
+**Code:** [`Scalper.py`](../Trading/Scalper.py) (`calibrate`, `mm_params`); also used by
 [`PaperTrades/sim.py`](../PaperTrades/sim.py)
 
 All quantities are in YES terms, over a window of recent trades.
@@ -457,7 +457,7 @@ markets still have informed traders [EKOP96].
 
 ## 8. Monte Carlo validation
 
-**Code:** `MarketMaker.py --simulate`
+**Code:** `py Trading/MarketMaker.py --simulate`
 
 A synthetic market starts with public value $v=0.5$. Noise and informed traders arrive as
 in Section 6.1. Informed moves become public after the trade. The model's quotes are
@@ -471,7 +471,7 @@ ratio.
 ## 9. Paper-trading simulator
 
 **Code:** [`PaperTrades/sim.py`](../PaperTrades/sim.py), [`sources.py`](../PaperTrades/sources.py),
-[`paper.py`](../PaperTrades/paper.py); simpler version in `Scalper.py scalp`
+[`paper.py`](../PaperTrades/paper.py); simpler version in `py Trading/Scalper.py scalp`
 
 ### 9.1 Event-driven design
 
@@ -507,7 +507,7 @@ is computed.
 
 ## 10. Evaluation
 
-**Code:** [`PaperTrades/analysis.py`](../PaperTrades/analysis.py), `Scalper.py report`
+**Code:** [`PaperTrades/analysis.py`](../PaperTrades/analysis.py), `py Trading/Scalper.py report`
 
 | test | definition | what it checks | literature |
 |---|---|---|---|
@@ -523,7 +523,7 @@ is computed.
 
 ## 11. Tipping-point windows for machine learning
 
-**Code:** [`TipWindows.py`](../TipWindows.py). Data: HuggingFace crypto 5m/15m trades.
+**Code:** [`TipWindows.py`](../DataPipeline/TipWindows.py). Data: HuggingFace crypto 5m/15m trades.
 
 Instead of sampling at fixed times, the series is sampled at **events**: sudden, lasting
 re-pricings. This is the event-based sampling idea of [LdP18]. The windows have the shape
@@ -572,8 +572,8 @@ are defined from trades only. The book columns are kept as deep-liquidity featur
 |---|---|---|
 | prices as probabilities | everywhere | WZ04, WZ06, Man06, Arr08 |
 | log-odds aggregation, delta method | `FairMV/core.py` | Sat14, Oeh92 |
-| arcsine transform | `TipWindows.py` | Bar47, Ans48 |
-| Glosten–Milgrom mid, implied μ | `FairMV/book.py`, `MarketMaker.py` | GM85, CG83, EKOP96 |
+| arcsine transform | `DataPipeline/TipWindows.py` | Bar47, Ans48 |
+| Glosten–Milgrom mid, implied μ | `FairMV/book.py`, `Trading/MarketMaker.py` | GM85, CG83, EKOP96 |
 | microprice (shrunk) | `FairMV/book.py` | Sto18, Gou13 |
 | impact mid | `FairMV/book.py` | Kyl85 |
 | bid–ask bounce correction | `FairMV/trades.py` | Rol84, GH88, HS97 |
@@ -583,17 +583,17 @@ are defined from trades only. The book columns are kept as deep-liquidity featur
 | inverse-variance, correlated fusion | `FairMV/combine.py` | BG69, Win81, CW99 |
 | Student-t robust weighting | `FairMV/combine.py` | LLT89, DLR77 |
 | Kalman local level | `FairMV/tracker.py`, `links.py` (move) | Kal60, Har89, DK12 |
-| AS intensities, reservation price | `MarketMaker.py` | AS08, HS81, GLF13, CJP15 |
-| Kelly / Merton sizing | `MarketMaker.py` | Kel56, Mer69, Tho06 |
-| impact-based calibration | `Scalper.py` | GH88, HS97, Has07 |
-| common random numbers | `MarketMaker.py` | Gla04 |
+| AS intensities, reservation price | `Trading/MarketMaker.py` | AS08, HS81, GLF13, CJP15 |
+| Kelly / Merton sizing | `Trading/MarketMaker.py` | Kel56, Mer69, Tho06 |
+| impact-based calibration | `Trading/Scalper.py` | GH88, HS97, Has07 |
+| common random numbers | `Trading/MarketMaker.py` | Gla04 |
 | queue-position fill simulation | `PaperTrades/sim.py` | CST10, HLR15, Gou13 |
 | markouts | `PaperTrades/analysis.py` | Has07, CJP15 |
 | skill score, NNLS, coverage | `PaperTrades/analysis.py` | Mur88, LH74, GBR07 |
-| Brier, proper scoring | `BuildML.py` | Bri50, GR07 |
-| leakage, time-ordered splits, event sampling | `BuildML.py`, `TipWindows.py` | Kau12, LdP18 |
-| LOB windows for deep learning | `TipWindows.py` | ZZR19, Ntk18, SC19 |
-| median smoothing | `TipWindows.py` | Tuk77 |
+| Brier, proper scoring | `DataPipeline/BuildML.py` | Bri50, GR07 |
+| leakage, time-ordered splits, event sampling | `DataPipeline/BuildML.py`, `DataPipeline/TipWindows.py` | Kau12, LdP18 |
+| LOB windows for deep learning | `DataPipeline/TipWindows.py` | ZZR19, Ntk18, SC19 |
+| median smoothing | `DataPipeline/TipWindows.py` | Tuk77 |
 
 ---
 

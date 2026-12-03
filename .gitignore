@@ -4,11 +4,19 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.ruff_cache/
 
-# Downloaded / generated data (~1.6 GB) - regenerate with the Fetch*/BuildML scripts
+# Downloaded / generated data (~1.6 GB) - regenerate with the DataPipeline scripts
 data/
 *.parquet
+*.npy
+
+# Paper-trading run outputs (large, machine-specific) - regenerate with PaperTrades/paper.py
+PaperTrades/runs/
+
+# Logs
 *.log
+*.err
 
 # OS / editor
 .DS_Store

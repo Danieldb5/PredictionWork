@@ -54,8 +54,9 @@ import numpy as np
 import pandas as pd
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
+for _p in (ROOT, os.path.join(ROOT, "DataPipeline"), os.path.join(ROOT, "Trading")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import FetchData as FD                                    # noqa: E402
 import Scalper as SC                                      # noqa: E402

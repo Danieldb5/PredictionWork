@@ -37,14 +37,14 @@ levels (long, lossless)
 -------------------------------------------------------------------------------
 USAGE
 -------------------------------------------------------------------------------
-  py FetchData.py --slug <market-slug> [<slug> ...]       specific markets
-  py FetchData.py --event <event-slug>                    every market in event(s)
-  py FetchData.py --token <token-id> [...]                specific outcome tokens
-  py FetchData.py --top 50                                top 50 live markets by 24h volume
-  py FetchData.py --vol-band 100 1000 --sample 100        100 random live markets whose 24h
+  py DataPipeline/FetchData.py --slug <market-slug> [<slug> ...]       specific markets
+  py DataPipeline/FetchData.py --event <event-slug>                    every market in event(s)
+  py DataPipeline/FetchData.py --token <token-id> [...]                specific outcome tokens
+  py DataPipeline/FetchData.py --top 50                                top 50 live markets by 24h volume
+  py DataPipeline/FetchData.py --vol-band 100 1000 --sample 100        100 random live markets whose 24h
                                                           volume is in [$100, $1000]; the set is
                                                           kept, resolved ones are replaced
-  py FetchData.py --all --min-volume 10000                every live market with a book
+  py DataPipeline/FetchData.py --all --min-volume 10000                every live market with a book
                                                           (filtered; there are ~140k live
                                                           markets, so unfiltered --all
                                                           takes minutes per round)
@@ -87,9 +87,12 @@ BOOKS_BATCH = 100       # token ids per POST /books request
 GAMMA_PAGE = 100        # Gamma caps page size at 100
 WORKERS = 4             # parallel /books requests
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repository root
+DATA = os.path.join(ROOT, "data")
+
 # Optional fair value model
 try:
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # FairMV package lives here
+    sys.path.insert(0, ROOT)   # the FairMV package lives in the repository root
     from FairMV import FairValueModel, OrderBook as FVBook  # type: ignore
     _FV_MODEL = FairValueModel()
 except Exception:  # noqa: BLE001
@@ -471,7 +474,7 @@ def compact(root: str) -> None:
             log(f"compacted {name}/{d}: {len(parts)} files -> 1 ({len(df):,} rows)")
 
 
-def load(root: str = "data", date: str | None = None):
+def load(root: str = DATA, date: str | None = None):
     """Load (snapshots, levels, markets) DataFrames. `date`='YYYY-MM-DD' to load one day."""
     filt = [("date", "=", date)] if date else None
     rd = lambda n: (pd.read_parquet(os.path.join(root, n), filters=filt)
@@ -580,7 +583,7 @@ def main(argv=None) -> None:
     ap.add_argument("--levels", type=int, default=20, help="price levels per side as wide columns (default 20)")
     ap.add_argument("--refresh-markets", type=float, default=900,
                     help="re-discover markets every N s for --top/--all (default 900)")
-    ap.add_argument("--out", default="data", help="output directory (default ./data)")
+    ap.add_argument("--out", default=DATA, help="output directory (default <repo>/data)")
     ap.add_argument("--once", action="store_true", help="fetch one snapshot and exit")
     ap.add_argument("--compact", action="store_true", help="merge part files per day and exit")
     args = ap.parse_args(argv)

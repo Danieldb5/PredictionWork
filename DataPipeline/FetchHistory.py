@@ -19,8 +19,8 @@ Output (default data/history/), all parquet, resumable (done-lists per stage):
   trades/part-*.parquet         (raw data-api columns + condition_id)
 
 Usage:
-  py FetchHistory.py all                      # everything, defaults below
-  py FetchHistory.py markets|books|prices|trades
+  py DataPipeline/FetchHistory.py all                      # everything, defaults below
+  py DataPipeline/FetchHistory.py markets|books|prices|trades
   options: --out data/history --closed 5000 --minute 2000 --trades-n 1000
            --workers 8 --limit N (cap live markets, for a quick test)
 
@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from FetchData import CLOB_URL, GAMMA_URL, GAMMA_PAGE, http, log, market_rows  # noqa: E402
+from FetchData import CLOB_URL, DATA, GAMMA_URL, GAMMA_PAGE, http, log, market_rows  # noqa: E402
 
 TRADES_URL = "https://data-api.polymarket.com/v2/trades"
 PART_SIZE = 500          # tokens / markets per part file
@@ -166,7 +166,7 @@ def load_markets(a, which=("live", "closed")) -> pd.DataFrame:
     fs = [os.path.join(a.out, f"markets_{w}.parquet") for w in which]
     fs = [f for f in fs if os.path.exists(f)]
     if not fs:
-        raise SystemExit("run `py FetchHistory.py markets` first")
+        raise SystemExit("run `py DataPipeline/FetchHistory.py markets` first")
     return pd.concat([pd.read_parquet(f).assign(_set=os.path.basename(f)[8:-8]) for f in fs], ignore_index=True)
 
 
@@ -300,7 +300,7 @@ def stage_trades(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stage", choices=["all", "markets", "books", "prices", "trades"])
-    ap.add_argument("--out", default=os.path.join("data", "history"))
+    ap.add_argument("--out", default=os.path.join(DATA, "history"))
     ap.add_argument("--closed", type=int, default=5000, help="biggest resolved markets to include")
     ap.add_argument("--minute", type=int, default=2000, help="live tokens to fetch 14d of 1-min prices for")
     ap.add_argument("--trades-n", type=int, default=1000, help="max trades per market")

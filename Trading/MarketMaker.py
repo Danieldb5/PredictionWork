@@ -77,9 +77,9 @@ market makers set half-spread s with edge 0, i.e. s = mu (s + J), so
 -------------------------------------------------------------------------------
 USAGE
 -------------------------------------------------------------------------------
-  py MarketMaker.py --demo                      example quotes at 3 inventory levels
-  py MarketMaker.py --simulate                  Monte Carlo: this model vs naive 1-tick quoting
-  py MarketMaker.py --slug <market-slug>        live recommended quotes (first outcome token)
+  py Trading/MarketMaker.py --demo                      example quotes at 3 inventory levels
+  py Trading/MarketMaker.py --simulate                  Monte Carlo: this model vs naive 1-tick quoting
+  py Trading/MarketMaker.py --slug <market-slug>        live recommended quotes (first outcome token)
      [--inventory 0] [--bankroll 1000] [--A-buy 60] [--A-sell 60] [--k 150]
      [--informed 6] [--J 0.03] [--fv 0.55] [--data data]
 """
@@ -87,7 +87,7 @@ USAGE
 from __future__ import annotations
 
 import argparse
-import json
+
 import math
 import os
 import sys
@@ -95,8 +95,8 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "FairMV"))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repository root
+sys.path.insert(0, ROOT)          # the FairMV package lives in the repository root
 
 
 # =============================================================================
@@ -332,20 +332,18 @@ def run_simulation(P: MMParams, paths: int) -> None:
 # Live recommendation
 # =============================================================================
 def live(args, P: MMParams) -> None:
-    import requests
-    from FairMV import FairValueModel, fetch_book  # noqa: E402
+    from FairMV import FairValueEngine  # noqa: E402
 
-    m = requests.get("https://gamma-api.polymarket.com/markets",
-                     params={"slug": args.slug}, timeout=15).json()
-    if not m:
+    eng = FairValueEngine.from_user_dir()       # book + trades + links + your views (FairMV/user/)
+    meta = eng.provider.market(args.slug)
+    if meta is None:
         raise SystemExit(f"no market '{args.slug}'")
-    m = m[0]
-    tok = json.loads(m["clobTokenIds"])[0]
-    outcome = json.loads(m["outcomes"])[0]
+    m = {"question": meta.question}
+    tok, outcome = meta.token_id, meta.outcome
 
-    book = fetch_book(tok)
-    res = FairValueModel().evaluate(book)
-    if res.fair_value is None or book.best_bid is None or book.best_ask is None:
+    book = eng.provider.book(tok)
+    res = eng.evaluate(book, eng.provider.trades(meta, 1000), meta)
+    if res.fair_value is None or book is None or book.best_bid is None or book.best_ask is None:
         print("Book is one-sided/empty: no quotes recommended.")
         return
     p = args.fv if args.fv is not None else res.fair_value
@@ -364,7 +362,9 @@ def live(args, P: MMParams) -> None:
     src_s = "recorded data" if s2 is not None else "2 lam_I J^2 (jump model)"
 
     print(f"\n=== {m.get('question')}  [{outcome} token]")
-    print(f"  market {book.best_bid:.3f} / {book.best_ask:.3f}   fair value {p:.4f} ({res.confidence})")
+    print(f"  market {book.best_bid:.3f} / {book.best_ask:.3f}   fair value {p:.4f} "
+          f"(sd {res.sd:.4f}, {res.confidence})")
+    print(res)
     print(f"  informed {P.lam_informed:.2f}/h, J={P.J:.3f} ({src_i})   noise {P.A_buy:.0f}/{P.A_sell:.0f} per h")
     print(f"  sigma^2 from {src_s}   inventory {args.inventory:+.0f}   bankroll ${P.bankroll:.0f}\n")
     print(quote(p, args.inventory, P, s2, book.best_bid, book.best_ask))
